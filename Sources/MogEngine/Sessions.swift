@@ -99,18 +99,21 @@ public final class WatchSession {
     private let armAt: Date
 
     public init(profile: Profile, thresholds: MatchThresholds, grace: Duration, dryRun: Bool,
-                armDelay: TimeInterval, inputLock: Bool = false, analyzer: FaceAnalyzer,
-                camera: Camera = Camera()) {
+                armDelay: TimeInterval, inputLock: Bool = false,
+                lockOnAbsence: Bool = false, absenceGrace: Duration = Guard.defaultAbsenceGrace,
+                analyzer: FaceAnalyzer, camera: Camera = Camera()) {
         self.profile = profile
         self.thresholds = thresholds
         self.dryRun = dryRun
         self.analyzer = analyzer
         self.camera = camera
-        self.guardian = Guard(grace: grace, inputLock: inputLock)
+        self.guardian = Guard(grace: grace, inputLock: inputLock,
+                              lockOnAbsence: lockOnAbsence, absenceGrace: absenceGrace)
         self.armAt = Date().addingTimeInterval(armDelay)
     }
 
     public var inputLock: Bool { guardian.inputLock }
+    public var lockOnAbsence: Bool { guardian.lockOnAbsence }
 
     /// True if the owner was in front of the camera within `window`. Used to gate Turn Off and Quit:
     /// while watching, only the owner can switch Mog off. Anyone else trying gets the Mac locked.

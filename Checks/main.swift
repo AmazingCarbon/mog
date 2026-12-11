@@ -196,6 +196,44 @@ do {
     check(g.observe(.empty, at: at(30), lastInput: at(29.9)) == .none, "input: disarm stops it")
 }
 
+// MARK: Guard — lock when owner is not in view (`lockOnAbsence`).
+
+do {
+    var g = Guard(lockOnAbsence: true, absenceGrace: .seconds(5)); g.arm(at: at(0))
+    for s in stride(from: 0.0, through: 30.0, by: 0.25) {
+        check(g.observe(.owner, at: at(s)) == .none, "absence: owner present never locks")
+    }
+    check(g.observe(.empty, at: at(31)) == .startWarning, "absence: empty starts warning")
+    check(g.warningReason == .absence, "absence: reason is absence")
+    check(g.remaining(at: at(33)) == .seconds(3), "absence: remaining uses absenceGrace")
+    check(g.observe(.empty, at: at(35.9)) == .none, "absence: no lock before absenceGrace")
+    check(g.observe(.owner, at: at(35.95)) == .cancelWarning, "absence: owner returning cancels")
+    check(g.state == .watching, "absence: back to watching")
+}
+do {
+    var g = Guard(lockOnAbsence: true, absenceGrace: .seconds(5)); g.arm(at: at(0))
+    check(g.observe(.unclear, at: at(1)) == .startWarning, "absence: unclear face starts warning (only owner keeps unlocked)")
+    check(g.observe(.empty, at: at(5.9)) == .none, "absence: still waiting before 5 s")
+    check(g.observe(.empty, at: at(6.0)) == .lock, "absence: locks at absenceGrace")
+    check(g.state == .locked && !g.isArmed, "absence: lock disarms guard")
+    check(g.observe(.empty, at: at(10)) == .none, "absence: no lock loop after locking")
+}
+do {
+    var g = Guard(grace: .seconds(1), lockOnAbsence: true, absenceGrace: .seconds(5)); g.arm(at: at(0))
+    check(g.observe(.empty, at: at(0)) == .startWarning, "absence→stranger: starts with absence")
+    check(g.observe(stranger, at: at(0.5)) == .startWarning, "absence→stranger: switches to stranger warning")
+    check(g.warningReason == .stranger, "absence→stranger: reason updated to stranger")
+    _ = g.observe(stranger, at: at(1.0))
+    check(g.observe(stranger, at: at(1.5)) == .lock, "absence→stranger: locks at stranger grace (1 s)")
+}
+do {
+    var g = Guard(inputLock: true, lockOnAbsence: true, absenceGrace: .seconds(5)); g.arm(at: at(0))
+    _ = g.observe(.owner, at: at(0.5))
+    check(g.observe(.empty, at: at(1)) == .startWarning, "absence+input: starts absence warning")
+    check(g.observe(.empty, at: at(2), lastInput: at(1.9)) == .lock, "absence+input: unseen input locks at once")
+    check(g.warningReason == .unseenInput, "absence+input: reason is unseenInput")
+}
+
 // MARK: Guard — owner gate for Turn Off / Quit.
 
 do {

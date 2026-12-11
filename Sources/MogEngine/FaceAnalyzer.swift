@@ -23,7 +23,7 @@ public struct AnalyzedFace {
 /// Not thread-safe; call from one queue.
 public final class FaceAnalyzer {
     public var minEyeDistance: Double = 26
-    public var maxYawDegrees: Double = 35
+    public var maxYawDegrees: Double = 75
     public var maxFaces = 4
     /// Diagnostics: receives each aligned 112×112 crop before embedding.
     public var onAligned: ((CVPixelBuffer) -> Void)?

@@ -146,7 +146,11 @@ final class WarningPanel {
     }
 
     func show(secondsLeft: Double, reason: WarningReason) {
-        heading.stringValue = reason == .unseenInput ? "Someone is typing while you're away" : "Someone else is looking"
+        switch reason {
+        case .unseenInput: heading.stringValue = "Someone is typing while you're away"
+        case .absence: heading.stringValue = "You're not in view"
+        case .stranger: heading.stringValue = "Someone else is looking"
+        }
         label.stringValue = String(format: "Locking in %.0f s unless you come back", secondsLeft.rounded(.up))
         guard !panel.isVisible else { return }
         if let screen = NSScreen.main?.visibleFrame {

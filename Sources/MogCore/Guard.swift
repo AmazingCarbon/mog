@@ -35,6 +35,8 @@ public enum WarningReason: Equatable, Sendable {
     case stranger
     /// Nobody is in view, yet a key was pressed or a mouse button clicked.
     case unseenInput
+    /// Owner is not in front of the camera (when `lockOnAbsence` is enabled).
+    case absence
 }
 
 /// The lock decision, isolated from camera and UI so it can be tested exhaustively.
@@ -53,9 +55,13 @@ public enum WarningReason: Equatable, Sendable {
 ///   after the last frame that showed any face, so typing while you're in view never counts, even if
 ///   the next frame misses you. Only an empty frame counts; an unclear face is someone, not nobody.
 ///   Input made behind the lock screen (the password) never counts (`ignoreInput(upTo:)`).
+/// - Absence (`lockOnAbsence`): if the owner's face is not recognized (`empty` or `unclear`),
+///   starts a warning countdown for `absenceGrace` and locks when it expires. Only the owner
+///   returning cancels it; a stranger appearing switches to the faster stranger countdown.
 /// - After `lock`, the guard disarms itself. The caller must re-arm explicitly.
 public struct Guard: Sendable {
     public static let defaultGrace: Duration = .seconds(1)
+    public static let defaultAbsenceGrace: Duration = .seconds(5)
     /// The input clock is re-derived from "seconds since last event" on every frame, so one event can
     /// appear to move by microseconds between frames. Anything this close is the same event.
     public static let inputJitter: Duration = .milliseconds(50)
@@ -64,6 +70,8 @@ public struct Guard: Sendable {
     public let toleratedGap: Duration
     public let minStrangerFrames: Int
     public let inputLock: Bool
+    public let lockOnAbsence: Bool
+    public let absenceGrace: Duration
 
     public private(set) var state: GuardState = .off
     public private(set) var warningReason: WarningReason?
@@ -78,12 +86,15 @@ public struct Guard: Sendable {
     private var lastHandledInput: ContinuousClock.Instant?
 
     public init(grace: Duration = Guard.defaultGrace, toleratedGap: Duration = .milliseconds(1500),
-                minStrangerFrames: Int = 3, inputLock: Bool = false) {
+                minStrangerFrames: Int = 3, inputLock: Bool = false,
+                lockOnAbsence: Bool = false, absenceGrace: Duration = Guard.defaultAbsenceGrace) {
         self.grace = grace
         // A gap longer than the countdown itself would let empty frames carry a warning to lock.
         self.toleratedGap = min(toleratedGap, max(grace, .milliseconds(500)))
         self.minStrangerFrames = max(1, minStrangerFrames)
         self.inputLock = inputLock
+        self.lockOnAbsence = lockOnAbsence
+        self.absenceGrace = absenceGrace
     }
 
     public var isArmed: Bool {
@@ -122,7 +133,8 @@ public struct Guard: Sendable {
     /// Seconds left before lock, while warning.
     public func remaining(at now: ContinuousClock.Instant) -> Duration? {
         guard case .warning(let since) = state else { return nil }
-        return max(.zero, grace - (now - since))
+        let limit = warningReason == .absence ? absenceGrace : grace
+        return max(.zero, limit - (now - since))
     }
 
     /// - Parameter lastInput: when the last key press, click, pointer movement or scroll happened, if known.
@@ -145,9 +157,30 @@ public struct Guard: Sendable {
                 return .startWarning
             }
             if let input = unseenInput(obs, lastInput: lastInput) { return lockForInput(input) }
+            if lockOnAbsence && !ownerInFrame {
+                state = .warning(since: now)
+                warningReason = .absence
+                return .startWarning
+            }
             return .none
 
         case .warning(let since):
+            if warningReason == .absence {
+                switch obs {
+                case .owner, .stranger(ownerAlsoPresent: true):
+                    return cancel()
+                case .stranger(ownerAlsoPresent: false):
+                    state = .warning(since: now)
+                    warningReason = .stranger
+                    lastStrangerAt = now
+                    strangerFrames = 1
+                    return .startWarning
+                case .empty, .unclear:
+                    if let input = unseenInput(obs, lastInput: lastInput) { return lockForInput(input) }
+                    if now - since >= absenceGrace { return lock() }
+                    return .none
+                }
+            }
             switch obs {
             case .owner, .stranger(ownerAlsoPresent: true):
                 return cancel()

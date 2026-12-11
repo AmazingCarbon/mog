@@ -21,6 +21,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                        keyEquivalent: "")
     private let stealthItem = NSMenuItem(title: "Stealth Mode (Camera Off Until Touched)", action: #selector(toggleStealth),
                                          keyEquivalent: "")
+    private let absenceItem = NSMenuItem(title: "Lock When I’m Not in View", action: #selector(toggleAbsence),
+                                         keyEquivalent: "")
+    private let resumeItem = NSMenuItem(title: "Turn Camera Back On After Unlock", action: #selector(toggleResume),
+                                        keyEquivalent: "")
     private let intrudersItem = NSMenuItem(title: "Open Intruder Photos", action: #selector(openIntruders),
                                            keyEquivalent: "")
     private let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates),
@@ -31,9 +35,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let photoDefaultsKey = "showIntruderPhoto"
     private static let inputDefaultsKey = "lockOnUnseenInput"
     private static let stealthDefaultsKey = "stealthMode"
+    private static let absenceDefaultsKey = "lockOnAbsence"
+    private static let resumeDefaultsKey = "resumeOnUnlock"
     private var stealthMode: Bool {
         get { UserDefaults.standard.bool(forKey: Self.stealthDefaultsKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.stealthDefaultsKey) }
+    }
+    private var lockOnAbsence: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.absenceDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.absenceDefaultsKey) }
+    }
+    private var resumeOnUnlock: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.resumeDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.resumeDefaultsKey) }
     }
     private var photoOnLock: Bool {
         get { UserDefaults.standard.bool(forKey: Self.photoDefaultsKey) }
@@ -52,6 +66,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var guarding: Bool { watch != nil || stealth != nil }
     /// A stealth owner check for Turn Off / Quit is running; further requests wait for it.
     private var gatePending = false
+    /// True if Mog locked the screen while `resumeOnUnlock` was enabled, so unlocking re-arms it.
+    private var shouldResumeOnUnlock = false
     private var enrollSession: EnrollSession?
     private var enrollWindow: EnrollWindow?
     private let warning = WarningPanel()
@@ -70,19 +86,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.setActivationPolicy(.accessory)
         for item in [statusLine, detailLine] { item.isEnabled = false }
-        for item in [toggleItem, enrollItem, forgetItem, inputItem, stealthItem, photoItem, intrudersItem, updateItem] {
+        for item in [toggleItem, enrollItem, forgetItem, inputItem, stealthItem, absenceItem, resumeItem, photoItem,
+                     intrudersItem, updateItem] {
             item.target = self
         }
         inputItem.toolTip = "Any key press, click or trackpad touch while nobody is in front of the camera "
             + "locks the Mac at once."
         stealthItem.toolTip = "The camera (and its green light) stays off until someone types, clicks or touches "
             + "the trackpad. Then Mog looks once: you → camera off; anyone else, or nobody, → locks at once."
+        absenceItem.toolTip = "Locks the Mac and turns off the camera if you aren’t in front of it for 5 seconds."
+        resumeItem.toolTip = "After Mog locks the screen, automatically turns the camera back on and listens for "
+            + "your face when you log back in."
         menu.autoenablesItems = false
         menu.delegate = self
         menu.items = [
             statusLine, detailLine, .separator(),
             toggleItem, .separator(),
-            stealthItem, inputItem, photoItem, intrudersItem, .separator(),
+            stealthItem, absenceItem, inputItem, resumeItem, photoItem, intrudersItem, .separator(),
             enrollItem, forgetItem, .separator(),
             updateItem, quitItem,
         ]
@@ -116,7 +136,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggle() {
         if guarding {
-            withOwner { [weak self] in self?.stopWatching(reason: "Off") }
+            withOwner { [weak self] in
+                self?.shouldResumeOnUnlock = false
+                self?.stopWatching(reason: "Off")
+            }
             return
         }
         guard let profile else { enroll(); return }
@@ -124,7 +147,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if stealthMode { return startStealth(profile: profile, embedder: embedder) }
         let session = WatchSession(profile: profile, thresholds: profile.thresholds, grace: Guard.defaultGrace,
                                    dryRun: false, armDelay: 3, inputLock: inputLock,
-                                   analyzer: FaceAnalyzer(embedder: embedder))
+                                   lockOnAbsence: lockOnAbsence, analyzer: FaceAnalyzer(embedder: embedder))
         session.capturePhoto = photoOnLock
         if photoOnLock {
             session.beforeLock = { jpeg in
@@ -235,6 +258,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()
     }
 
+    @objc private func toggleAbsence() {
+        lockOnAbsence.toggle()
+        if guarding { lastDetail = "Turn Mog off and on for this to take effect" }
+        refresh()
+    }
+
+    @objc private func toggleResume() {
+        resumeOnUnlock.toggle()
+        if !resumeOnUnlock { shouldResumeOnUnlock = false }
+        refresh()
+    }
+
     // MARK: Updates
 
     /// Checks GitHub for a newer Homebrew release, only when clicked. If one is waiting from an earlier
@@ -314,6 +349,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func screenUnlocked() {
         refusedAt = nil
         let restored = IntruderPhoto.needsRestore && IntruderPhoto.restoreWallpaper()
+        if shouldResumeOnUnlock && !guarding && profile != nil {
+            shouldResumeOnUnlock = false
+            toggle()
+            if guarding {
+                lastDetail = restored
+                    ? "Welcome back. Wallpaper restored. Watching again…"
+                    : "Welcome back. Camera back on, watching…"
+            }
+            refresh()
+            return
+        }
+        shouldResumeOnUnlock = false
         if !guarding && profile != nil {
             lastDetail = restored
                 ? "Welcome back. Intruder photo saved; wallpaper restored. Mog is off."
@@ -329,7 +376,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch tick.action {
         case .lock:
             warning.hide()
-            let why = tick.reason == .unseenInput ? "Touched with nobody in view" : "Stranger in view"
+            if tick.locked && resumeOnUnlock { shouldResumeOnUnlock = true }
+            let why: String
+            switch tick.reason {
+            case .unseenInput: why = "Touched with nobody in view"
+            case .absence: why = "You weren't in view"
+            case .stranger, nil: why = "Stranger in view"
+            }
             stopWatching(reason: tick.locked ? "\(why). Locked. Off." : "Lock failed. Off.")
             if !tick.locked { alert("Mog could not lock the screen", "The macOS lock call failed.") }
             return
@@ -343,7 +396,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if case .off = tick.state {
             lastDetail = "Arming…"
         } else if let left = tick.secondsLeft {
-            let what = tick.reason == .unseenInput ? "Typing with nobody in view" : "Stranger in view"
+            let what: String
+            switch tick.reason {
+            case .unseenInput: what = "Typing with nobody in view"
+            case .absence: what = "You're not in view"
+            case .stranger, nil: what = "Stranger in view"
+            }
             lastDetail = String(format: "%@. Locking in %.0f s", what, left.rounded(.up))
         } else if labels.contains(where: { $0.0 == .owner }) {
             lastDetail = String(format: "You're here (match %.2f)", labels.map(\.1).max() ?? 0)
@@ -361,6 +419,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard stealth != nil else { return }
         switch tick.action {
         case .lock(let reason):
+            if tick.locked && resumeOnUnlock { shouldResumeOnUnlock = true }
             let what = reason == .stranger ? "Stranger touched the Mac" : "Touched while you weren't there"
             stopWatching(reason: tick.locked ? "\(what). Locked. Off." : "Lock failed. Off.")
             if !tick.locked { alert("Mog could not lock the screen", "The macOS lock call failed.") }
@@ -408,6 +467,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if ok { return action() }
                     // The check itself locked the Mac (or the screen was already locked).
                     self.refusedAt = Date()
+                    if self.resumeOnUnlock { self.shouldResumeOnUnlock = true }
                     self.warning.hide()
                     self.stopWatching(reason: "Locked: you weren't in view when Mog was switched off.")
                 }
@@ -432,6 +492,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refusedAt = Date()
         warning.hide()
         let locked = watch.lockNow()
+        if locked && resumeOnUnlock { shouldResumeOnUnlock = true }
         self.watch = nil
         NSApp.setActivationPolicy(.accessory)
         lastDetail = locked ? "Locked: you weren't in view when Mog was switched off." : "Lock failed. Off."
@@ -519,6 +580,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inputItem.state = inputLock ? .on : .off
         // The typing rule is built into stealth mode, so its own switch doesn't apply there.
         inputItem.isEnabled = !stealthMode
+        absenceItem.state = lockOnAbsence ? .on : .off
+        absenceItem.isEnabled = !stealthMode
+        resumeItem.state = resumeOnUnlock ? .on : .off
         stealthItem.state = stealthMode ? .on : .off
         intrudersItem.isHidden = IntruderPhoto.all().isEmpty
         updateItem.title = checkingForUpdates ? "Checking for Updates…"
