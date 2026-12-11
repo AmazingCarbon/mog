@@ -14,8 +14,10 @@ mog — lock the Mac when someone else looks at it.
 
 USAGE
   mog enroll [--samples N]        Record your face (look at the camera, move your head a little).
-  mog test   [--grace S] [--photo] [--no-input-lock] [--stealth]      Dry run: live log. NEVER locks.
-  mog watch  [--grace S] [--photo] [--no-input-lock] [--stealth] [-v] Guard for real. Locks once, then exits.
+  mog test   [--grace S] [--photo] [--no-input-lock] [--lock-when-away] [--absence-grace S] [--stealth]
+             Dry run: live log. NEVER locks.
+  mog watch  [--grace S] [--photo] [--no-input-lock] [--lock-when-away] [--absence-grace S] [--resume-on-unlock] [--stealth] [-v]
+             Guard for real. Locks once (or resumes after unlock with --resume-on-unlock).
   mog lock-test                   Lock the screen in 3 seconds (checks the lock path).
   mog status                      Profile, model, camera, lock availability.
   mog probe                       8 s camera diagnostic: detection, alignment, embedding stability.
@@ -33,6 +35,13 @@ OPTIONS
   --grace S        Seconds a stranger must stay in view before lock (default 1).
   --no-input-lock  Don't lock when someone types, clicks or touches the trackpad while nobody is in
                    view. (On by default: any touch with no face in view locks at once, no countdown.)
+  --lock-when-away Lock the Mac and turn off the camera if you aren't in front of it for
+                   --absence-grace seconds (default 5).
+  --absence-grace S
+                   Seconds you can be out of view before --lock-when-away locks (default 5).
+  --resume-on-unlock
+                   In `watch`, after locking, wait until you log back in, then turn the camera
+                   back on and resume watching.
   --stealth        Camera off (no green light) until someone types, clicks or touches the trackpad.
                    Then it looks once: you → camera off again; anyone else, or nobody within
                    2.5 s → lock at once, no countdown. After 3 s untouched, the next touch is
@@ -65,8 +74,11 @@ func option(_ name: String) -> Double? {
 let verbose = flag("-v", "--verbose")
 let photoOnLock = flag("--photo")
 let inputLock = !flag("--no-input-lock")
+let lockWhenAway = flag("--lock-when-away")
+let resumeOnUnlock = flag("--resume-on-unlock")
 let stealth = flag("--stealth")
 let graceSeconds = option("--grace") ?? 1
+let absenceGraceSeconds = option("--absence-grace") ?? 5
 let thresholdOverride = option("--threshold").map(Float.init)
 let strangerOverride = option("--stranger").map(Float.init)
 let sampleTarget = Int(option("--samples") ?? 12)
@@ -174,104 +186,140 @@ func guardLoop(dryRun: Bool) -> Never {
         owner: thresholdOverride ?? profile.threshold,
         stranger: strangerOverride ?? profile.thresholds.stranger)
     let (analyzer, camera) = loadEngine()
-    let session = WatchSession(profile: profile, thresholds: thresholds,
-                               grace: .milliseconds(Int(graceSeconds * 1000)), dryRun: dryRun,
-                               armDelay: dryRun ? 0 : 3, inputLock: inputLock, analyzer: analyzer, camera: camera)
     let logEveryFrame = dryRun || verbose
-    session.capturePhoto = photoOnLock
     MainActor.assumeIsolated { restorePendingWallpaper() }
-    if photoOnLock && !dryRun {
-        session.beforeLock = { jpeg in
-            guard let jpeg else { return }
-            MainActor.assumeIsolated {
-                do {
-                    let url = try IntruderPhoto.save(jpeg)
-                    try IntruderPhoto.showOnLockScreen(url)
-                    print("\(stamp())  intruder photo on lock screen: \(url.path)")
-                } catch {
-                    print("\(stamp())  could not set intruder photo: \(error)")
-                }
-            }
-        }
-    }
 
     print(dryRun
         ? "DRY RUN: will never lock. Ctrl-C to stop."
-        : "WATCHING: will lock once when a stranger stays \(graceSeconds)s without you. Ctrl-C to stop.")
+        : "WATCHING: will lock when a stranger stays \(graceSeconds)s without you\(lockWhenAway ? " or you're away \(absenceGraceSeconds)s" : ""). Ctrl-C to stop.")
     print(String(format: "profile: %d samples, you ≥ %.2f, stranger < %.2f, grace %.1fs",
                  profile.samples.count, thresholds.owner, thresholds.stranger, graceSeconds))
     print(inputLock
-        ? "input lock: on (any key, click or trackpad touch with nobody in view locks at once)\n"
-        : "input lock: off\n")
-    if !dryRun { print("arming in 3 s…") }
+        ? "input lock: on (any key, click or trackpad touch with nobody in view locks at once)"
+        : "input lock: off")
+    if lockWhenAway {
+        print(String(format: "away lock: on (locks after %.1fs when you're not in view)", absenceGraceSeconds))
+    }
+    if resumeOnUnlock && !dryRun {
+        print("resume on unlock: on (will turn camera back on after you log back in)")
+    }
+    print("")
 
-    var lastState = ""
-    var lastHeartbeat = Date()
-    var announcedArmed = false
+    var activeSession: WatchSession?
 
-    session.onTick = { tick in
-        let faceText = tick.faces.isEmpty ? "-" : tick.faces.map { describe($0, thresholds: thresholds, profile: profile) }
-            .joined(separator: ", ")
-        let stateText: String
-        switch tick.state {
-        case .off: stateText = "off"
-        case .watching: stateText = "watching"
-        case .locked: stateText = "LOCK"
-        case .warning: stateText = String(format: "WARNING (%@) lock in %.1fs",
-                                          tick.reason == .unseenInput ? "input, nobody in view" : "stranger",
-                                          tick.secondsLeft ?? 0)
-        }
-        if !dryRun && !announcedArmed && tick.state != .off {
-            announcedArmed = true
-            print("\(stamp())  ARMED")
-        }
-
-        switch tick.action {
-        case .startWarning:
-            print("\u{7}\(stamp())  !!! STRANGER: \(faceText). Locking in \(graceSeconds)s unless you return.")
-        case .cancelWarning:
-            let ownerBack = tick.observation == .owner || tick.observation == .stranger(ownerAlsoPresent: true)
-            print("\(stamp())  warning cancelled (\(ownerBack ? "owner back" : "stranger gone"))")
-        case .lock:
-            let why = tick.reason == .unseenInput
-                ? String(format: "touched with nobody in view (input %.2f s ago)", InputActivity.secondsSinceAnyInput)
-                : "stranger"
-            if dryRun {
-                print("\u{7}\(stamp())  >>> WOULD LOCK NOW: \(why) (dry run), re-arming")
-                if let jpeg = tick.intruderJPEG {
-                    if let url = try? IntruderPhoto.save(jpeg) { print("\(stamp())  intruder photo saved: \(url.path)") }
+    func startSession() {
+        let session = WatchSession(profile: profile, thresholds: thresholds,
+                                   grace: .milliseconds(Int(graceSeconds * 1000)), dryRun: dryRun,
+                                   armDelay: dryRun ? 0 : 3, inputLock: inputLock,
+                                   lockOnAbsence: lockWhenAway,
+                                   absenceGrace: .milliseconds(Int(absenceGraceSeconds * 1000)),
+                                   analyzer: analyzer, camera: camera)
+        session.capturePhoto = photoOnLock
+        if photoOnLock && !dryRun {
+            session.beforeLock = { jpeg in
+                guard let jpeg else { return }
+                MainActor.assumeIsolated {
+                    do {
+                        let url = try IntruderPhoto.save(jpeg)
+                        try IntruderPhoto.showOnLockScreen(url)
+                        print("\(stamp())  intruder photo on lock screen: \(url.path)")
+                    } catch {
+                        print("\(stamp())  could not set intruder photo: \(error)")
+                    }
                 }
-            } else {
-                print("\(stamp())  >>> \(tick.locked ? "LOCKED" : "LOCK CALL FAILED"): \(why)")
-                print("Mog is now off. Run `mog watch` again to re-arm.")
-                if IntruderPhoto.needsRestore {
-                    // Stay alive until you unlock, then put your wallpaper back.
-                    DispatchQueue.main.async { waitForUnlockThenRestore(exitCode: tick.locked ? 0 : 1) }
-                    return
-                }
-                exit(tick.locked ? 0 : 1)
             }
-        case .none:
-            break
+        }
+        if !dryRun { print("arming in 3 s…") }
+
+        var lastState = ""
+        var lastHeartbeat = Date()
+        var announcedArmed = false
+
+        session.onTick = { tick in
+            let faceText = tick.faces.isEmpty ? "-" : tick.faces.map { describe($0, thresholds: thresholds, profile: profile) }
+                .joined(separator: ", ")
+            let reasonLabel: String
+            switch tick.reason {
+            case .unseenInput: reasonLabel = "input, nobody in view"
+            case .absence: reasonLabel = "away"
+            case .stranger, nil: reasonLabel = "stranger"
+            }
+            let stateText: String
+            switch tick.state {
+            case .off: stateText = "off"
+            case .watching: stateText = "watching"
+            case .locked: stateText = "LOCK"
+            case .warning: stateText = String(format: "WARNING (%@) lock in %.1fs", reasonLabel, tick.secondsLeft ?? 0)
+            }
+            if !dryRun && !announcedArmed && tick.state != .off {
+                announcedArmed = true
+                print("\(stamp())  ARMED")
+            }
+
+            switch tick.action {
+            case .startWarning:
+                if tick.reason == .absence {
+                    print("\u{7}\(stamp())  !!! NOT IN VIEW: locking in \(absenceGraceSeconds)s unless you return.")
+                } else {
+                    print("\u{7}\(stamp())  !!! STRANGER: \(faceText). Locking in \(graceSeconds)s unless you return.")
+                }
+            case .cancelWarning:
+                let ownerBack = tick.observation == .owner || tick.observation == .stranger(ownerAlsoPresent: true)
+                print("\(stamp())  warning cancelled (\(ownerBack ? "owner back" : "stranger gone"))")
+            case .lock:
+                let why: String
+                switch tick.reason {
+                case .unseenInput:
+                    why = String(format: "touched with nobody in view (input %.2f s ago)", InputActivity.secondsSinceAnyInput)
+                case .absence:
+                    why = "not in view"
+                case .stranger, nil:
+                    why = "stranger"
+                }
+                if dryRun {
+                    print("\u{7}\(stamp())  >>> WOULD LOCK NOW: \(why) (dry run), re-arming")
+                    if let jpeg = tick.intruderJPEG {
+                        if let url = try? IntruderPhoto.save(jpeg) { print("\(stamp())  intruder photo saved: \(url.path)") }
+                    }
+                } else {
+                    print("\(stamp())  >>> \(tick.locked ? "LOCKED" : "LOCK CALL FAILED"): \(why) (camera off)")
+                    if resumeOnUnlock && tick.locked {
+                        DispatchQueue.main.async { waitForUnlockAndResume { startSession() } }
+                        return
+                    }
+                    print("Mog is now off. Run `mog watch` again to re-arm.")
+                    if IntruderPhoto.needsRestore {
+                        // Stay alive until you unlock, then put your wallpaper back.
+                        DispatchQueue.main.async { waitForUnlockThenRestore(exitCode: tick.locked ? 0 : 1) }
+                        return
+                    }
+                    exit(tick.locked ? 0 : 1)
+                }
+            case .none:
+                break
+            }
+
+            if logEveryFrame {
+                print("\(stamp())  faces: \(faceText)  →  \(stateText)")
+            } else if stateText != lastState || Date().timeIntervalSince(lastHeartbeat) > 30 {
+                if !stateText.hasPrefix("WARNING") || !lastState.hasPrefix("WARNING") {
+                    print("\(stamp())  \(stateText)  (faces: \(faceText))")
+                }
+                lastHeartbeat = Date()
+            }
+            lastState = stateText
         }
 
-        if logEveryFrame {
-            print("\(stamp())  faces: \(faceText)  →  \(stateText)")
-        } else if stateText != lastState || Date().timeIntervalSince(lastHeartbeat) > 30 {
-            if !stateText.hasPrefix("WARNING") || !lastState.hasPrefix("WARNING") {
-                print("\(stamp())  \(stateText)  (faces: \(faceText))")
-            }
-            lastHeartbeat = Date()
-        }
-        lastState = stateText
+        activeSession = session
+        do { try session.start() } catch { fail("\(error)") }
     }
 
     onInterrupt {
-        session.stop()
+        activeSession?.stop()
         MainActor.assumeIsolated { restorePendingWallpaper() }
         print("\nstopped")
     }
-    do { try session.start() } catch { fail("\(error)") }
+    startSession()
     dispatchMain()
 }
 
@@ -385,6 +433,39 @@ func waitForUnlockThenRestore(exitCode: Int32) {
         MainActor.assumeIsolated { _ = IntruderPhoto.restoreWallpaper() }
         print("\(stamp())  wallpaper restored")
         exit(exitCode)
+    }
+    t.resume()
+    unlockTimer = t
+}
+
+/// Polls the session lock state: once the lock screen has come and gone, restore any wallpaper and resume.
+func waitForUnlockAndResume(_ resume: @escaping () -> Void) {
+    print("\(stamp())  camera off; waiting for you to unlock to resume watching…")
+    var sawLocked = false
+    let started = Date()
+    let t = DispatchSource.makeTimerSource(queue: .main)
+    t.schedule(deadline: .now() + 1, repeating: 1)
+    t.setEventHandler {
+        let locked = ScreenLock.isScreenLocked
+        if locked { sawLocked = true }
+        if sawLocked && !locked {
+            t.cancel()
+            unlockTimer = nil
+            if IntruderPhoto.needsRestore {
+                MainActor.assumeIsolated { _ = IntruderPhoto.restoreWallpaper() }
+                print("\(stamp())  wallpaper restored")
+            }
+            print("\(stamp())  unlocked — turning camera back on…")
+            resume()
+        } else if !sawLocked && Date().timeIntervalSince(started) > 10 {
+            t.cancel()
+            unlockTimer = nil
+            if IntruderPhoto.needsRestore {
+                MainActor.assumeIsolated { _ = IntruderPhoto.restoreWallpaper() }
+            }
+            print("\(stamp())  lock screen did not appear; exiting")
+            exit(1)
+        }
     }
     t.resume()
     unlockTimer = t
